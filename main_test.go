@@ -108,9 +108,9 @@ func (v *fakeVerifier) PerformsUV() bool { return v.performsUV }
 // constructs an ecdsa.PrivateKey without setting X/Y on the public key — newer
 // Go (>=1.20) rejects that during ecdsa.SignASN1.
 type fakeSigner struct {
-	mu       sync.Mutex
-	keys     map[string]*ecdsa.PrivateKey // credID-as-string → key
-	counter  uint32
+	mu      sync.Mutex
+	keys    map[string]*ecdsa.PrivateKey // credID-as-string → key
+	counter uint32
 }
 
 func newFakeSigner() *fakeSigner {
@@ -1491,11 +1491,12 @@ func TestGetAssertion_ResidentCredentialMinimalUserFields(t *testing.T) {
 
 // COSE EC2 public key shape: the inner crypto key inside MakeCredential's
 // authenticatorData must be a valid P-256 ES256 key. Field tags:
-//   1  (kty)  = 2  (EC2)
-//   3  (alg)  = -7 (ES256)
-//   -1 (crv)  = 1  (P-256)
-//   -2 (x)    = 32 bytes
-//   -3 (y)    = 32 bytes
+//
+//	1  (kty)  = 2  (EC2)
+//	3  (alg)  = -7 (ES256)
+//	-1 (crv)  = 1  (P-256)
+//	-2 (x)    = 32 bytes
+//	-3 (y)    = 32 bytes
 func TestMakeCredential_COSEKeyShape(t *testing.T) {
 	verifier := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
 	s := newTestServer(t, verifier, &fakePinentry{})
@@ -1914,5 +1915,174 @@ func TestHandleCtap2_SendsKeepaliveUntilReply(t *testing.T) {
 		if e != "keepalive:0x01" {
 			t.Fatalf("unexpected event before reply: %q", e)
 		}
+	}
+}
+
+// =====================================================================
+// CTAP2 tpm attestation
+// =====================================================================
+
+type fakeAttester struct {
+	*fakeSigner
+	calls    int
+	err      error
+	lastAuth []byte
+	lastHash []byte
+	lastApp  []byte
+}
+
+func (f *fakeAttester) Attest(keyHandle, applicationParam, authData, clientDataHash []byte) (*ctap2.TPMAttestation, error) {
+	f.calls++
+	f.lastAuth = append([]byte(nil), authData...)
+	f.lastHash = append([]byte(nil), clientDataHash...)
+	f.lastApp = append([]byte(nil), applicationParam...)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &ctap2.TPMAttestation{
+		Ver:      "2.0",
+		Alg:      -65535,
+		X5c:      [][]byte{{0x30, 0x03, 0x02, 0x01, 0x01}, {0x30, 0x03, 0x02, 0x01, 0x02}},
+		Sig:      []byte{0x00, 0x14, 0x00, 0x00, 0x00, 0x01},
+		CertInfo: []byte{0xff, 0x54, 0x43, 0x47},
+		PubArea:  []byte{0x00, 0x23},
+	}, nil
+}
+
+func newAttestTestServer(t *testing.T) (*server, *fakeAttester) {
+	t.Helper()
+	verifier := &fakeVerifier{nextResult: VerifyResult{OK: true}}
+	s := newTestServer(t, verifier, &fakePinentry{})
+	fa := &fakeAttester{fakeSigner: s.signer.(*fakeSigner)}
+	s.signer = fa
+	s.attester = fa
+	s.aaguid = windowsHelloHardwareAAGUID
+	return s, fa
+}
+
+func TestMakeCredential_TPMAttestation(t *testing.T) {
+	s, fa := newAttestTestServer(t)
+
+	resp := &fakeResponder{}
+	payload := makeMakeCredCBOR(t, "attest.example", "Attest", "user", false, false)
+	s.handleMakeCredential(context.Background(), resp, fidohid.AuthEvent{}, payload)
+	if got := resp.lastCtap2().status; got != ctap2.StatusOK {
+		t.Fatalf("expected StatusOK, got 0x%02x", got)
+	}
+
+	var top map[int]cbor.RawMessage
+	if err := cbor.Unmarshal(resp.lastCtap2().data, &top); err != nil {
+		t.Fatalf("decode response: %s", err)
+	}
+	var format string
+	cbor.Unmarshal(top[1], &format)
+	if format != "tpm" {
+		t.Fatalf("fmt = %q, want tpm", format)
+	}
+
+	var att map[string]cbor.RawMessage
+	if err := cbor.Unmarshal(top[3], &att); err != nil {
+		t.Fatalf("decode attStmt: %s", err)
+	}
+	for _, k := range []string{"ver", "alg", "x5c", "sig", "certInfo", "pubArea"} {
+		if _, ok := att[k]; !ok {
+			t.Errorf("attStmt missing %q", k)
+		}
+	}
+	var ver string
+	cbor.Unmarshal(att["ver"], &ver)
+	if ver != "2.0" {
+		t.Errorf("ver = %q, want 2.0", ver)
+	}
+	var alg int
+	cbor.Unmarshal(att["alg"], &alg)
+	if alg != -65535 {
+		t.Errorf("alg = %d, want -65535", alg)
+	}
+	var x5c [][]byte
+	cbor.Unmarshal(att["x5c"], &x5c)
+	if len(x5c) != 2 {
+		t.Errorf("x5c has %d certs, want 2", len(x5c))
+	}
+
+	var authData []byte
+	cbor.Unmarshal(top[2], &authData)
+	if len(authData) < 53 {
+		t.Fatalf("authData too short: %d", len(authData))
+	}
+	if !bytes.Equal(authData[37:53], s.aaguid[:]) {
+		t.Errorf("authData AAGUID = %x, want %x", authData[37:53], s.aaguid)
+	}
+
+	if fa.calls != 1 {
+		t.Fatalf("attester calls = %d, want 1", fa.calls)
+	}
+	if !bytes.Equal(fa.lastAuth, authData) {
+		t.Errorf("attester did not receive the returned authData")
+	}
+	wantApp := rpIDHash("attest.example")
+	if !bytes.Equal(fa.lastApp, wantApp[:]) {
+		t.Errorf("attester applicationParam = %x, want %x", fa.lastApp, wantApp)
+	}
+	if len(fa.lastHash) != 32 {
+		t.Errorf("attester clientDataHash length = %d, want 32", len(fa.lastHash))
+	}
+}
+
+func TestMakeCredential_AttestationFailureFallsBackToNone(t *testing.T) {
+	s, fa := newAttestTestServer(t)
+	fa.err = errors.New("tpm unavailable")
+
+	resp := &fakeResponder{}
+	payload := makeMakeCredCBOR(t, "fallback.example", "Fallback", "user", false, false)
+	s.handleMakeCredential(context.Background(), resp, fidohid.AuthEvent{}, payload)
+	if got := resp.lastCtap2().status; got != ctap2.StatusOK {
+		t.Fatalf("expected StatusOK, got 0x%02x", got)
+	}
+
+	var top map[int]cbor.RawMessage
+	cbor.Unmarshal(resp.lastCtap2().data, &top)
+	var format string
+	cbor.Unmarshal(top[1], &format)
+	if format != "none" {
+		t.Fatalf("fmt = %q, want none on attestation failure", format)
+	}
+	var authData []byte
+	cbor.Unmarshal(top[2], &authData)
+	if len(authData) < 53 {
+		t.Fatalf("authData too short: %d", len(authData))
+	}
+	if !bytes.Equal(authData[37:53], make([]byte, 16)) {
+		t.Errorf("none fallback must zero the AAGUID, got %x", authData[37:53])
+	}
+}
+
+func TestGetInfo_AAGUIDWithAttester(t *testing.T) {
+	s, _ := newAttestTestServer(t)
+	resp := &fakeResponder{}
+	s.handleGetInfo(context.Background(), resp, fidohid.AuthEvent{})
+	if got := resp.lastCtap2().status; got != ctap2.StatusOK {
+		t.Fatalf("expected StatusOK, got 0x%02x", got)
+	}
+
+	var top map[int]cbor.RawMessage
+	cbor.Unmarshal(resp.lastCtap2().data, &top)
+	var aaguid []byte
+	cbor.Unmarshal(top[3], &aaguid)
+	if !bytes.Equal(aaguid, windowsHelloHardwareAAGUID[:]) {
+		t.Errorf("GetInfo AAGUID = %x, want %x", aaguid, windowsHelloHardwareAAGUID)
+	}
+}
+
+func TestParseAAGUID(t *testing.T) {
+	got, err := parseAAGUID("08987058-cadc-4b81-b6e1-30de50dcbe96")
+	if err != nil {
+		t.Fatalf("parseAAGUID: %s", err)
+	}
+	if got != windowsHelloHardwareAAGUID {
+		t.Errorf("parseAAGUID = %x, want %x", got, windowsHelloHardwareAAGUID)
+	}
+	if _, err := parseAAGUID("not-a-uuid"); err == nil {
+		t.Errorf("parseAAGUID accepted invalid input")
 	}
 }

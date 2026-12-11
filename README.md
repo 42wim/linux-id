@@ -89,6 +89,69 @@ To use fingerprint authentication, run:
 
 When a site requests `rk=true` (resident key), linux-id stores the credential locally at `~/.config/linux-id/creds.json`.
 
+### Hardware attestation (TPM)
+
+By default `MakeCredential` returns `fmt: "none"`. linux-id can instead return a
+CTAP2 `tpm` attestation statement backed by a TPM-resident AIK and a
+Microsoft-issued AIK certificate.
+
+1. Provision the AIK with [akcli](https://github.com/google/security-research/tree/master/pocs/bios/tpm-carte-blanche/cmd/akcli):
+
+   ```bash
+   git clone https://github.com/google/security-research
+   cd security-research/pocs/bios/tpm-carte-blanche
+   go build ./cmd/akcli
+   sudo ./akcli
+   ```
+
+   `akcli` talks to Microsoft's AIK SCEP service, creates the AIK in the TPM,
+   and writes `xxxxxxxx.aik` containing the AIK template and certificate. The
+   AIK private key stays in the TPM.
+
+2. Build the certificate chain. The AIK certificate's issuer is the per-TPM
+   Microsoft intermediate; the root is `Microsoft TPM Root Certificate
+   Authority 2014`, which is the Windows Hello Hardware root in FIDO MDS.
+
+   ```bash
+   jq -r .Certificate xxxxxxxx.aik | base64 -d > aik.der
+   openssl x509 -inform DER -in aik.der -out aik.pem
+
+   # Get the CA bundle from the AIK service. The key id is in the AIK
+   # certificate's issuer (CN=IFX-KEYID-...):
+   # https://ifx-keyid-<keyid>.microsoftaik.azure.net/templates/Aik/scep?operation=GetCACertChain&message=default
+   curl ... -o aik-ca.p7b
+   openssl pkcs7 -inform DER -in aik-ca.p7b -print_certs -out aik-ca.pem
+
+   cat aik.pem aik-ca.pem > aik-chain.pem
+   ```
+
+3. Run linux-id with the AIK and chain:
+
+   ```bash
+   ./linux-id --aik-file xxxxxxxx.aik --ak-chain aik-chain.pem
+   ```
+
+`MakeCredential` then returns `ver`, `alg`, `x5c`, `sig`, `certInfo`, and
+`pubArea`. The AAGUID defaults to `08987058-cadc-4b81-b6e1-30de50dcbe96`
+(Windows Hello Hardware);
+linux-id uses the AIK certificate's `id-fido-gen-ce-aaguid` extension when
+present, and `--aaguid` overrides it.
+
+Caveats:
+
+- `akcli` and Microsoft's AIK SCEP service are intended for Windows Device
+  Health Attestation, not FIDO. This provisioning path is unsupported and may
+  change or be blocked.
+- The Microsoft AIK certificate has the TCG AIK EKU and TPM SAN, but usually no
+  FIDO `id-fido-gen-ce-aaguid` extension. Relying parties that require that
+  extension may reject the attestation.
+- The Windows Hello Hardware metadata advertises RS256 credentials, while
+  linux-id registers ES256 credentials. A strict relying party may reject that
+  mismatch.
+- The AIK certificate is bound to this TPM and expires; re-run `akcli` and
+  update the chain when needed.
+- Without `--aik-file`, linux-id keeps returning `fmt: "none"`.
+
 ## Future work
 
 - [ ] Add to linux distro package managers

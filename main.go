@@ -8,12 +8,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"math/big"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +35,17 @@ import (
 var backend = flag.String("backend", "tpm", "tpm|memory")
 var device = flag.String("device", "/dev/tpmrm0", "TPM device path")
 var auth = flag.String("auth", "pinentry", "pinentry|fprintd — pinentry confirms presence (UP only); fprintd verifies identity via fingerprint (UP+UV)")
+var aikFile = flag.String("aik-file", "", "TPM AIK template+certificate JSON from akcli (enables tpm attestation)")
+var akChain = flag.String("ak-chain", "", "PEM certificate chain for the AIK (issuers of --aik-file)")
+var aaguidFlag = flag.String("aaguid", "", "AAGUID UUID override (default: Windows Hello Hardware with --aik-file, else all-zero)")
+
+// windowsHelloHardwareAAGUID is the FIDO MDS AAGUID whose attestation root is
+// the Microsoft TPM Root Certificate Authority 2014, the chain the Microsoft
+// AIK service issues under.
+var windowsHelloHardwareAAGUID = [16]byte{
+	0x08, 0x98, 0x70, 0x58, 0xca, 0xdc, 0x4b, 0x81,
+	0xb6, 0xe1, 0x30, 0xde, 0x50, 0xdc, 0xbe, 0x96,
+}
 
 // ctap2Enc is the CTAP2 Canonical CBOR encoder. Per CTAP §6, all CTAP2
 // messages must use canonical encoding (sorted keys, shortest-form integers,
@@ -222,6 +235,8 @@ type server struct {
 	pe       pinentryClient // CTAP1/U2F — browser-retry dedup via challenge params
 	verifier UserVerifier   // CTAP2 — configured via --auth flag
 	signer   Signer
+	attester Attester // non-nil when TPM attestation is configured
+	aaguid   [16]byte
 	cs       *ctap2.CredStore
 }
 
@@ -229,6 +244,12 @@ type Signer interface {
 	RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, error)
 	SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, error)
 	Counter() uint32
+}
+
+// Attester is implemented by signers that can produce a CTAP2 "tpm"
+// attestation statement for a newly registered credential.
+type Attester interface {
+	Attest(keyHandle, applicationParam, authData, clientDataHash []byte) (*ctap2.TPMAttestation, error)
 }
 
 func newServer() *server {
@@ -262,7 +283,63 @@ func newServer() *server {
 		}
 		s.signer = signer
 	}
+
+	var configuredAAGUID [16]byte
+	if *aaguidFlag != "" {
+		var err error
+		configuredAAGUID, err = parseAAGUID(*aaguidFlag)
+		if err != nil {
+			log.Fatalf("invalid --aaguid: %s", err)
+		}
+	}
+
+	switch {
+	case *aikFile == "":
+		s.aaguid = configuredAAGUID
+	case *backend != "tpm":
+		log.Printf("warning: --aik-file requires --backend tpm; TPM attestation disabled")
+		s.aaguid = configuredAAGUID
+	default:
+		tpmSigner, ok := s.signer.(*tpm.TPM)
+		if !ok {
+			log.Printf("warning: TPM signer does not support attestation")
+			s.aaguid = configuredAAGUID
+			break
+		}
+		info, err := tpmSigner.LoadAK(*aikFile, *akChain)
+		if err != nil {
+			log.Printf("TPM attestation disabled: %s", err)
+			s.aaguid = configuredAAGUID
+			break
+		}
+		s.attester = tpmSigner
+		switch {
+		case *aaguidFlag != "":
+			s.aaguid = configuredAAGUID
+			if len(info.AAGUID) == 16 && !bytes.Equal(info.AAGUID, s.aaguid[:]) {
+				log.Fatalf("--aaguid %s does not match AIK certificate AAGUID %x", *aaguidFlag, info.AAGUID)
+			}
+		case len(info.AAGUID) == 16:
+			copy(s.aaguid[:], info.AAGUID)
+		default:
+			s.aaguid = windowsHelloHardwareAAGUID
+		}
+		log.Printf("TPM attestation enabled: alg=%d aaguid=%x x5c=%d", info.Alg, s.aaguid, info.ChainLen)
+	}
 	return &s
+}
+
+// parseAAGUID accepts the canonical UUID form (or 32 hex digits) and returns
+// its 16-byte representation.
+func parseAAGUID(s string) ([16]byte, error) {
+	var out [16]byte
+	clean := strings.ReplaceAll(strings.ReplaceAll(s, "-", ""), ":", "")
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) != 16 {
+		return out, fmt.Errorf("AAGUID must be 32 hexadecimal digits")
+	}
+	copy(out[:], b)
+	return out, nil
 }
 
 func (s *server) run() {
@@ -298,10 +375,14 @@ func (s *server) run() {
 		req := evt.Req
 
 		if req.Command == fidoauth.CmdAuthenticate {
-			log.Printf("got AuthenticateCmd site=%s", sitesignatures.FromAppParam(req.Authenticate.ApplicationParam))
+			log.Printf("got AuthenticateCmd site=%s keyHandle=%d ctrl=0x%02x",
+				sitesignatures.FromAppParam(req.Authenticate.ApplicationParam),
+				len(req.Authenticate.KeyHandle), req.Authenticate.Ctrl)
 			s.handleAuthenticate(ctx, token, evt)
 		} else if req.Command == fidoauth.CmdRegister {
-			log.Printf("got RegisterCmd site=%s", sitesignatures.FromAppParam(req.Register.ApplicationParam))
+			log.Printf("got RegisterCmd site=%s app=%x challenge=%x",
+				sitesignatures.FromAppParam(req.Register.ApplicationParam),
+				req.Register.ApplicationParam, req.Register.ChallengeParam)
 			s.handleRegister(ctx, token, evt)
 		} else if req.Command == fidoauth.CmdVersion {
 			log.Print("got VersionCmd")
@@ -372,7 +453,6 @@ func (s *server) handleAuthenticate(parentCtx context.Context, token tokenRespon
 	var userPresent uint8
 
 	if req.Authenticate.Ctrl == fidoauth.CtrlEnforeUserPresenceAndSign {
-
 		pinResultCh, err := s.pe.ConfirmPresence("FIDO Confirm Auth", req.Authenticate.ChallengeParam, req.Authenticate.ApplicationParam)
 
 		if err != nil {
@@ -528,6 +608,7 @@ func (s *server) registerSite(ctx context.Context, token tokenResponder, evt fid
 		log.Printf("write register response err: %s", err)
 		return
 	}
+	log.Printf("U2F register ok: keyHandle=%d bytes", len(keyHandle))
 }
 
 // handleCtap2 dispatches incoming CTAP2 (CmdCbor) events.
@@ -537,6 +618,7 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 		return
 	}
 	cmd, payload := evt.RawCbor[0], evt.RawCbor[1:]
+	log.Printf("got CTAP2 command 0x%02x payload=%d bytes", cmd, len(payload))
 	switch cmd {
 	case ctap2.CmdGetInfo:
 		s.handleGetInfo(ctx, token, evt)
@@ -620,12 +702,17 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 		"uv": s.verifier.PerformsUV(),
 	}
 
+	aaguid := make([]byte, 16)
+	copy(aaguid, s.aaguid[:])
+	versions := []string{"FIDO_2_0", "U2F_V2"}
 	response := map[int]interface{}{
-		1: []string{"FIDO_2_0", "U2F_V2"},
-		3: make([]byte, 16), // AAGUID: 16 zero bytes (uncertified)
+		1: versions,
+		3: aaguid,
 		4: options,
 		5: 1200, // maxMsgSize
 	}
+	log.Printf("GetInfo response: versions=%v aaguid=%x options=%v maxMsgSize=%d attestation=%v",
+		versions, aaguid, options, 1200, s.attester != nil)
 	encoded, err := ctap2Enc.Marshal(response)
 	if err != nil {
 		log.Printf("GetInfo marshal err: %s", err)
@@ -651,6 +738,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusInvalidCbor, nil)
 		return
 	}
+	log.Printf("MakeCredential request: rp=%q algs=%v options=%+v exclude=%d",
+		req.RP.ID, req.PubKeyCredParams, req.Options, len(req.ExcludeList))
 
 	// Verify at least one supported algorithm (ES256 = -7).
 	hasES256 := false
@@ -751,18 +840,38 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	authDataBuf.Write(rpIdHash[:])
 	authDataBuf.WriteByte(authFlags)
 	binary.Write(&authDataBuf, binary.BigEndian, s.signer.Counter())
-	authDataBuf.Write(make([]byte, 16)) // AAGUID: 16 zero bytes
+	authDataBuf.Write(s.aaguid[:])
 	binary.Write(&authDataBuf, binary.BigEndian, uint16(len(keyHandle)))
 	authDataBuf.Write(keyHandle)
 	authDataBuf.Write(coseKeyBytes)
 	authDataBytes := authDataBuf.Bytes()
 
-	// Use "none" attestation: we have no hardware cert chain to present,
-	// and returning the shared SoftU2F cert causes servers to reject the credential.
+	format := "none"
+	attStmt := map[string]interface{}{}
+	if s.attester != nil {
+		att, err := s.attester.Attest(keyHandle, rpIdHash[:], authDataBytes, req.ClientDataHash)
+		if err != nil {
+			log.Printf("MakeCredential TPM attestation err: %s", err)
+			// AAGUID is only meaningful with an attestation; zero it for none.
+			authDataBytes = append([]byte(nil), authDataBytes...)
+			copy(authDataBytes[37:53], make([]byte, 16))
+		} else {
+			format = "tpm"
+			attStmt = map[string]interface{}{
+				"ver":      att.Ver,
+				"alg":      att.Alg,
+				"x5c":      att.X5c,
+				"sig":      att.Sig,
+				"certInfo": att.CertInfo,
+				"pubArea":  att.PubArea,
+			}
+		}
+	}
+
 	response := map[int]interface{}{
-		1: "none",
+		1: format,
 		2: authDataBytes,
-		3: map[interface{}]interface{}{},
+		3: attStmt,
 	}
 	encoded, err := ctap2Enc.Marshal(response)
 	if err != nil {
@@ -787,7 +896,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		}
 	}
 
-	log.Printf("MakeCredential ok: rp=%s keyHandle=%d bytes", req.RP.ID, len(keyHandle))
+	log.Printf("MakeCredential ok: rp=%s keyHandle=%d bytes fmt=%s", req.RP.ID, len(keyHandle), format)
 	token.WriteCtap2Response(ctx, evt, ctap2.StatusOK, encoded)
 }
 
@@ -807,6 +916,8 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusInvalidCbor, nil)
 		return
 	}
+	log.Printf("GetAssertion request: rp=%q options=%+v allowList=%d",
+		req.RPID, req.Options, len(req.AllowList))
 
 	// If the RP requests uv=true but our verifier only provides user presence, reject.
 	if req.Options != nil && req.Options.UV && !s.verifier.PerformsUV() {

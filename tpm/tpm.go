@@ -27,6 +27,7 @@ var (
 type TPM struct {
 	devicePath string
 	mu         sync.Mutex
+	ak         *akConfig
 }
 
 func (t *TPM) open() (transport.TPMCloser, error) {
@@ -128,10 +129,10 @@ func (t *TPM) RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, 
 		Parameters: tpm2.NewTPMUPublicParms(
 			tpm2.TPMAlgECC,
 			&tpm2.TPMSECCParms{
-				Scheme: tpm2.TPMTECCScheme{
-					Scheme:  tpm2.TPMAlgECDSA,
-					Details: tpm2.NewTPMUAsymScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSigSchemeECDSA{HashAlg: tpm2.TPMAlgSHA256}),
-				},
+				// WebAuthn TPM verifiers require the credential pubArea's
+				// ECC scheme to be TPM_ALG_NULL; the signing scheme is
+				// supplied per TPM2_Sign call.
+				Scheme:  tpm2.TPMTECCScheme{Scheme: tpm2.TPMAlgNull},
 				CurveID: tpm2.TPMECCNistP256,
 			},
 		),
@@ -217,6 +218,66 @@ func (t *TPM) RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, 
 	return out.Bytes(), x, y, nil
 }
 
+// decodeKeyHandle splits a key handle into the TPM2B_PRIVATE, TPM2B_PUBLIC
+// and the per-credential seed used to rebuild the primary parent.
+func decodeKeyHandle(keyHandle []byte) (priv, pub, seed []byte, err error) {
+	dec := lencode.NewDecoder(bytes.NewReader(keyHandle), lencode.SeparatorOpt(separator))
+
+	priv, err = dec.Decode()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pub, err = dec.Decode()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	seed, err = dec.Decode()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if _, err = dec.Decode(); err != io.EOF {
+		return nil, nil, nil, fmt.Errorf("invalid key handle")
+	}
+	return priv, pub, seed, nil
+}
+
+// loadCredentialChild recreates the credential's primary parent, loads the
+// wrapped child key and flushes the parent. The returned child handle stays
+// loaded until the caller flushes it.
+func loadCredentialChild(conn transport.TPM, priv, pub, seed, applicationParam []byte) (handle tpm2.TPMHandle, name tpm2.TPM2BName, public tpm2.TPM2BPublic, err error) {
+	srkTemplate := primaryKeyTmpl(seed, applicationParam)
+
+	createPrimaryRsp, err := tpm2.CreatePrimary{
+		PrimaryHandle: tpm2.AuthHandle{
+			Handle: tpm2.TPMRHOwner,
+			Auth:   tpm2.PasswordAuth(nil),
+		},
+		InPublic: tpm2.New2B(srkTemplate),
+	}.Execute(conn)
+	if err != nil {
+		return 0, tpm2.TPM2BName{}, tpm2.TPM2BPublic{}, fmt.Errorf("CreatePrimary key err: %w", err)
+	}
+	defer func() {
+		tpm2.FlushContext{FlushHandle: createPrimaryRsp.ObjectHandle}.Execute(conn)
+	}()
+
+	inPublic := tpm2.BytesAs2B[tpm2.TPMTPublic, *tpm2.TPMTPublic](pub)
+	loadRsp, err := tpm2.Load{
+		ParentHandle: tpm2.AuthHandle{
+			Handle: createPrimaryRsp.ObjectHandle,
+			Name:   createPrimaryRsp.Name,
+			Auth:   tpm2.PasswordAuth(nil),
+		},
+		InPrivate: tpm2.TPM2BPrivate{Buffer: priv},
+		InPublic:  inPublic,
+	}.Execute(conn)
+	if err != nil {
+		return 0, tpm2.TPM2BName{}, tpm2.TPM2BPublic{}, fmt.Errorf("Load err: %w", err)
+	}
+
+	return loadRsp.ObjectHandle, loadRsp.Name, inPublic, nil
+}
+
 func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -227,62 +288,15 @@ func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 	}
 	defer tpmConn.Close()
 
-	dec := lencode.NewDecoder(bytes.NewReader(keyHandle), lencode.SeparatorOpt(separator))
-
-	invalidHandleErr := fmt.Errorf("invalid key handle")
-
-	privBytes, err := dec.Decode()
+	privBytes, pubBytes, seed, err := decodeKeyHandle(keyHandle)
 	if err != nil {
-		return nil, invalidHandleErr
+		return nil, fmt.Errorf("invalid key handle")
 	}
 
-	pubBytes, err := dec.Decode()
+	signingKey, signingName, _, err := loadCredentialChild(tpmConn, privBytes, pubBytes, seed, applicationParam)
 	if err != nil {
-		return nil, invalidHandleErr
+		return nil, err
 	}
-
-	seed, err := dec.Decode()
-	if err != nil {
-		return nil, invalidHandleErr
-	}
-
-	_, err = dec.Decode()
-	if err != io.EOF {
-		return nil, invalidHandleErr
-	}
-
-	srkTemplate := primaryKeyTmpl(seed, applicationParam)
-
-	createPrimaryRsp, err := tpm2.CreatePrimary{
-		PrimaryHandle: tpm2.AuthHandle{
-			Handle: tpm2.TPMRHOwner,
-			Auth:   tpm2.PasswordAuth(nil),
-		},
-		InPublic: tpm2.New2B(srkTemplate),
-	}.Execute(tpmConn)
-	if err != nil {
-		return nil, fmt.Errorf("CreatePrimary key err: %w", err)
-	}
-
-	parentHandle := createPrimaryRsp.ObjectHandle
-	defer func() {
-		tpm2.FlushContext{FlushHandle: parentHandle}.Execute(tpmConn)
-	}()
-
-	loadRsp, err := tpm2.Load{
-		ParentHandle: tpm2.AuthHandle{
-			Handle: parentHandle,
-			Name:   createPrimaryRsp.Name,
-			Auth:   tpm2.PasswordAuth(nil),
-		},
-		InPrivate: tpm2.TPM2BPrivate{Buffer: privBytes},
-		InPublic:  tpm2.BytesAs2B[tpm2.TPMTPublic, *tpm2.TPMTPublic](pubBytes),
-	}.Execute(tpmConn)
-	if err != nil {
-		return nil, fmt.Errorf("Load err: %w", err)
-	}
-
-	signingKey := loadRsp.ObjectHandle
 	defer func() {
 		tpm2.FlushContext{FlushHandle: signingKey}.Execute(tpmConn)
 	}()
@@ -290,7 +304,7 @@ func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 	signRsp, err := tpm2.Sign{
 		KeyHandle: tpm2.AuthHandle{
 			Handle: signingKey,
-			Name:   loadRsp.Name,
+			Name:   signingName,
 			Auth:   tpm2.PasswordAuth(nil),
 		},
 		Digest: tpm2.TPM2BDigest{Buffer: digest},
