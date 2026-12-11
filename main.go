@@ -38,6 +38,7 @@ var auth = flag.String("auth", "pinentry", "pinentry|fprintd — pinentry confir
 var aikFile = flag.String("aik-file", "", "TPM AIK template+certificate JSON from akcli (enables tpm attestation)")
 var akChain = flag.String("ak-chain", "", "PEM certificate chain for the AIK (issuers of --aik-file)")
 var aaguidFlag = flag.String("aaguid", "", "AAGUID UUID override (default: Windows Hello Hardware with --aik-file, else all-zero)")
+var tpmRawSignature = flag.Bool("tpm-raw-signature", false, "emit the raw TPM signature in attStmt.sig (workaround for Yubico java-webauthn-server)")
 
 // windowsHelloHardwareAAGUID is the FIDO MDS AAGUID whose attestation root is
 // the Microsoft TPM Root Certificate Authority 2014, the chain the Microsoft
@@ -313,6 +314,9 @@ func newServer() *server {
 			break
 		}
 		s.attester = tpmSigner
+		if *tpmRawSignature {
+			tpmSigner.SetRawSignature(true)
+		}
 		switch {
 		case *aaguidFlag != "":
 			s.aaguid = configuredAAGUID
@@ -324,7 +328,8 @@ func newServer() *server {
 		default:
 			s.aaguid = windowsHelloHardwareAAGUID
 		}
-		log.Printf("TPM attestation enabled: alg=%d aaguid=%x x5c=%d", info.Alg, s.aaguid, info.ChainLen)
+		log.Printf("TPM attestation enabled: alg=%d aaguid=%x x5c=%d rawSig=%v",
+			info.Alg, s.aaguid, info.ChainLen, *tpmRawSignature)
 	}
 	return &s
 }

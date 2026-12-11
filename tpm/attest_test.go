@@ -281,6 +281,41 @@ func TestPublicKeysEqual(t *testing.T) {
 	}
 }
 
+func TestRawTPMSignature(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x5a}, 256)
+	rsaSig := tpm2.TPMTSignature{
+		SigAlg: tpm2.TPMAlgRSASSA,
+		Signature: tpm2.NewTPMUSignature(tpm2.TPMAlgRSASSA, &tpm2.TPMSSignatureRSA{
+			Hash: tpm2.TPMAlgSHA1,
+			Sig:  tpm2.TPM2BPublicKeyRSA{Buffer: raw},
+		}),
+	}
+	got, err := rawTPMSignature(rsaSig)
+	if err != nil {
+		t.Fatalf("rawTPMSignature RSA: %s", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Errorf("RSA raw signature mismatch")
+	}
+
+	eccSig := tpm2.TPMTSignature{
+		SigAlg: tpm2.TPMAlgECDSA,
+		Signature: tpm2.NewTPMUSignature(tpm2.TPMAlgECDSA, &tpm2.TPMSSignatureECC{
+			Hash:       tpm2.TPMAlgSHA256,
+			SignatureR: tpm2.TPM2BECCParameter{Buffer: []byte{1}},
+			SignatureS: tpm2.TPM2BECCParameter{Buffer: []byte{2}},
+		}),
+	}
+	got, err = rawTPMSignature(eccSig)
+	if err != nil {
+		t.Fatalf("rawTPMSignature ECDSA: %s", err)
+	}
+	want := []byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02}
+	if !bytes.Equal(got, want) {
+		t.Errorf("ECDSA raw signature = %x, want %x", got, want)
+	}
+}
+
 func TestParseAIKTemplate(t *testing.T) {
 	tmpl := &tpm2.TPMTPublic{
 		Type:    tpm2.TPMAlgRSA,

@@ -132,7 +132,14 @@ Microsoft-issued AIK certificate.
    ```
 
 `MakeCredential` then returns `ver`, `alg`, `x5c`, `sig`, `certInfo`, and
-`pubArea`. The AAGUID defaults to `08987058-cadc-4b81-b6e1-30de50dcbe96`
+`pubArea`. Some relying-party libraries (notably Yubico's
+`java-webauthn-server`, used by Shibboleth) pass `attStmt.sig` directly to
+Java's `Signature.verify` instead of parsing the spec-mandated
+`TPMT_SIGNATURE` structure. Add `--tpm-raw-signature` for those verifiers to
+emit the raw RSA/ECDSA signature. The default remains the spec-shaped
+`TPMT_SIGNATURE`.
+
+The AAGUID defaults to `08987058-cadc-4b81-b6e1-30de50dcbe96`
 (Windows Hello Hardware);
 linux-id uses the AIK certificate's `id-fido-gen-ce-aaguid` extension when
 present, and `--aaguid` overrides it.

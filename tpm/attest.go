@@ -20,6 +20,8 @@ import (
 
 	tpm2 "github.com/google/go-tpm/tpm2"
 	"github.com/matejsmycka/linux-id/ctap2"
+	"golang.org/x/crypto/cryptobyte"
+	cryptobyteasn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
 var (
@@ -47,6 +49,50 @@ type akConfig struct {
 	alg           int
 	hash          crypto.Hash
 	certifyScheme tpm2.TPMTSigScheme
+	rawSig        bool
+}
+
+// SetRawSignature makes Attest emit the raw signature instead of a spec-shaped
+// TPMT_SIGNATURE. Some relying-party libraries (notably Yubico's
+// java-webauthn-server) pass attStmt.sig directly to Java's Signature.verify
+// and therefore require the raw signature.
+func (t *TPM) SetRawSignature(raw bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ak != nil {
+		t.ak.rawSig = raw
+	}
+}
+
+func rawTPMSignature(sig tpm2.TPMTSignature) ([]byte, error) {
+	switch sig.SigAlg {
+	case tpm2.TPMAlgRSASSA:
+		rsassa, err := sig.Signature.RSASSA()
+		if err != nil {
+			return nil, fmt.Errorf("RSASSA signature: %w", err)
+		}
+		return rsassa.Sig.Buffer, nil
+	case tpm2.TPMAlgRSAPSS:
+		rsapss, err := sig.Signature.RSAPSS()
+		if err != nil {
+			return nil, fmt.Errorf("RSAPSS signature: %w", err)
+		}
+		return rsapss.Sig.Buffer, nil
+	case tpm2.TPMAlgECDSA:
+		ecdsaSig, err := sig.Signature.ECDSA()
+		if err != nil {
+			return nil, fmt.Errorf("ECDSA signature: %w", err)
+		}
+		r := new(big.Int).SetBytes(ecdsaSig.SignatureR.Buffer)
+		s := new(big.Int).SetBytes(ecdsaSig.SignatureS.Buffer)
+		var b cryptobyte.Builder
+		b.AddASN1(cryptobyteasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+			b.AddASN1BigInt(r)
+			b.AddASN1BigInt(s)
+		})
+		return b.Bytes()
+	}
+	return nil, fmt.Errorf("unsupported TPM signature algorithm %#x", sig.SigAlg)
 }
 
 // LoadAK loads an AIK template and certificate produced by akcli. The template
@@ -474,11 +520,19 @@ func (t *TPM) Attest(keyHandle, applicationParam, authData, clientDataHash []byt
 		return nil, fmt.Errorf("TPM2_Certify returned no certInfo")
 	}
 
+	sigBytes := tpm2.Marshal(rsp.Signature)
+	if ak.rawSig {
+		sigBytes, err = rawTPMSignature(rsp.Signature)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &ctap2.TPMAttestation{
 		Ver:      "2.0",
 		Alg:      ak.alg,
 		X5c:      ak.chain,
-		Sig:      tpm2.Marshal(rsp.Signature),
+		Sig:      sigBytes,
 		CertInfo: certInfo,
 		PubArea:  credPublic.Bytes(),
 	}, nil
