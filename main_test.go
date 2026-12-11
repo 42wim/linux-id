@@ -2086,3 +2086,97 @@ func TestParseAAGUID(t *testing.T) {
 		t.Errorf("parseAAGUID accepted invalid input")
 	}
 }
+
+// =====================================================================
+// Test-only --insecure-skip-presence
+// =====================================================================
+
+func TestAutoVerifier(t *testing.T) {
+	ch, err := (autoVerifier{}).VerifyUser("test")
+	if err != nil {
+		t.Fatalf("VerifyUser: %s", err)
+	}
+	if r := <-ch; !r.OK {
+		t.Fatalf("auto verifier returned %+v", r)
+	}
+	if (autoVerifier{}).PerformsUV() {
+		t.Errorf("auto verifier must not claim UV")
+	}
+}
+
+func TestU2FRegister_SkipPresence(t *testing.T) {
+	pe := &fakePinentry{}
+	s := newTestServer(t, &fakeVerifier{}, pe)
+	s.skipPresence = true
+
+	req := &fidoauth.AuthenticatorRequest{
+		Command: fidoauth.CmdRegister,
+		Register: &fidoauth.AuthenticatorRegisterReq{
+			ChallengeParam:   sha256.Sum256([]byte("skip-register-challenge")),
+			ApplicationParam: rpIDHash("skip.example"),
+		},
+	}
+	resp := &fakeResponder{}
+	s.handleRegister(context.Background(), resp, fidohid.AuthEvent{Req: req})
+
+	if got := resp.lastU2F().status; got != statuscode.NoError {
+		t.Fatalf("register status = 0x%04x, want NoError", got)
+	}
+	if got := pe.snapshotPromptCount(); got != 0 {
+		t.Errorf("pinentry prompts = %d, want 0", got)
+	}
+	if len(resp.lastU2F().data) == 0 {
+		t.Errorf("empty register response")
+	}
+}
+
+func TestU2FAuthenticate_SkipPresence(t *testing.T) {
+	pe := &fakePinentry{}
+	s := newTestServer(t, &fakeVerifier{}, pe)
+	s.skipPresence = true
+
+	appParam := rpIDHash("skip-auth.example")
+	keyHandle, _, _, err := s.signer.RegisterKey(appParam[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &fidoauth.AuthenticatorRequest{
+		Command: fidoauth.CmdAuthenticate,
+		Authenticate: &fidoauth.AuthenticatorAuthReq{
+			Ctrl:             fidoauth.CtrlEnforeUserPresenceAndSign,
+			ChallengeParam:   sha256.Sum256([]byte("skip-auth-challenge")),
+			ApplicationParam: appParam,
+			KeyHandle:        keyHandle,
+		},
+	}
+	resp := &fakeResponder{}
+	s.handleAuthenticate(context.Background(), resp, fidohid.AuthEvent{Req: req})
+
+	if got := resp.lastU2F().status; got != statuscode.NoError {
+		t.Fatalf("authenticate status = 0x%04x, want NoError", got)
+	}
+	if got := pe.snapshotPromptCount(); got != 0 {
+		t.Errorf("pinentry prompts = %d, want 0", got)
+	}
+	data := resp.lastU2F().data
+	if len(data) < 5 || data[0] != 0x01 {
+		t.Errorf("UP byte = %x, want 0x01 with a counter+signature", data)
+	}
+}
+
+func TestCTAP2_SkipPresence(t *testing.T) {
+	pe := &fakePinentry{}
+	s := newTestServer(t, &fakeVerifier{}, pe)
+	s.verifier = newCachingVerifier(autoVerifier{})
+	s.skipPresence = true
+
+	resp := &fakeResponder{}
+	payload := makeMakeCredCBOR(t, "skip-ctap2.example", "Skip", "user", false, false)
+	s.handleMakeCredential(context.Background(), resp, fidohid.AuthEvent{}, payload)
+	if got := resp.lastCtap2().status; got != ctap2.StatusOK {
+		t.Fatalf("status = 0x%02x, want StatusOK", got)
+	}
+	if got := pe.snapshotPromptCount(); got != 0 {
+		t.Errorf("pinentry prompts = %d, want 0", got)
+	}
+}

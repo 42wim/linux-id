@@ -89,6 +89,16 @@ To use fingerprint authentication, run:
 
 When a site requests `rk=true` (resident key), linux-id stores the credential locally at `~/.config/linux-id/creds.json`.
 
+### Testing without user confirmation
+
+`--insecure-skip-presence` makes both CTAP1/U2F and CTAP2 operations answer
+without pinentry or fprintd. It is insecure: any site can register or
+authenticate without a user gesture. Use it only on a test machine.
+
+```bash
+./linux-id --insecure-skip-presence
+```
+
 ### Hardware attestation (TPM)
 
 By default `MakeCredential` returns `fmt: "none"`. linux-id can instead return a

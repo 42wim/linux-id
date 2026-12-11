@@ -39,6 +39,7 @@ var aikFile = flag.String("aik-file", "", "TPM AIK template+certificate JSON fro
 var akChain = flag.String("ak-chain", "", "PEM certificate chain for the AIK (issuers of --aik-file)")
 var aaguidFlag = flag.String("aaguid", "", "AAGUID UUID override (default: Windows Hello Hardware with --aik-file, else all-zero)")
 var tpmRawSignature = flag.Bool("tpm-raw-signature", false, "emit the raw TPM signature in attStmt.sig (workaround for Yubico java-webauthn-server)")
+var skipPresence = flag.Bool("insecure-skip-presence", false, "TEST ONLY: answer FIDO operations without user presence/verification")
 
 // windowsHelloHardwareAAGUID is the FIDO MDS AAGUID whose attestation root is
 // the Microsoft TPM Root Certificate Authority 2014, the chain the Microsoft
@@ -102,6 +103,19 @@ type UserVerifier interface {
 	// (e.g. fingerprint). Used to set the UV flag in authenticatorData honestly.
 	PerformsUV() bool
 }
+
+// autoVerifier is the test-only verifier used by --insecure-skip-presence.
+// It answers immediately and never claims to identify the user, so UP is set
+// but UV remains clear.
+type autoVerifier struct{}
+
+func (autoVerifier) VerifyUser(string) (<-chan VerifyResult, error) {
+	ch := make(chan VerifyResult, 1)
+	ch <- VerifyResult{OK: true}
+	return ch, nil
+}
+
+func (autoVerifier) PerformsUV() bool { return false }
 
 type pinentryVerifier struct{ pe *pinentry.Pinentry }
 
@@ -233,12 +247,13 @@ type pinentryClient interface {
 }
 
 type server struct {
-	pe       pinentryClient // CTAP1/U2F — browser-retry dedup via challenge params
-	verifier UserVerifier   // CTAP2 — configured via --auth flag
-	signer   Signer
-	attester Attester // non-nil when TPM attestation is configured
-	aaguid   [16]byte
-	cs       *ctap2.CredStore
+	pe           pinentryClient // CTAP1/U2F — browser-retry dedup via challenge params
+	verifier     UserVerifier   // CTAP2 — configured via --auth flag
+	signer       Signer
+	attester     Attester // non-nil when TPM attestation is configured
+	aaguid       [16]byte
+	skipPresence bool // test-only --insecure-skip-presence
+	cs           *ctap2.CredStore
 }
 
 type Signer interface {
@@ -266,6 +281,11 @@ func newServer() *server {
 		inner = &fprintdVerifier{fp: fprintd.New()}
 	default:
 		inner = &pinentryVerifier{pe: pe}
+	}
+	if *skipPresence {
+		log.Printf("WARNING: --insecure-skip-presence is enabled; FIDO operations will not require user confirmation")
+		inner = autoVerifier{}
+		s.skipPresence = true
 	}
 	s.verifier = newCachingVerifier(inner)
 
@@ -458,42 +478,47 @@ func (s *server) handleAuthenticate(parentCtx context.Context, token tokenRespon
 	var userPresent uint8
 
 	if req.Authenticate.Ctrl == fidoauth.CtrlEnforeUserPresenceAndSign {
-		pinResultCh, err := s.pe.ConfirmPresence("FIDO Confirm Auth", req.Authenticate.ChallengeParam, req.Authenticate.ApplicationParam)
+		if s.skipPresence {
+			log.Printf("WARNING: --insecure-skip-presence: authenticating without user confirmation")
+			userPresent = 0x01
+		} else {
+			pinResultCh, err := s.pe.ConfirmPresence("FIDO Confirm Auth", req.Authenticate.ChallengeParam, req.Authenticate.ApplicationParam)
 
-		if err != nil {
-			log.Printf("pinentry err: %s", err)
-			token.WriteResponse(parentCtx, evt, nil, statuscode.ConditionsNotSatisfied)
+			if err != nil {
+				log.Printf("pinentry err: %s", err)
+				token.WriteResponse(parentCtx, evt, nil, statuscode.ConditionsNotSatisfied)
 
-			return
-		}
+				return
+			}
 
-		childCtx, cancel := context.WithTimeout(parentCtx, 750*time.Millisecond)
-		defer cancel()
+			childCtx, cancel := context.WithTimeout(parentCtx, 750*time.Millisecond)
+			defer cancel()
 
-		select {
-		case result := <-pinResultCh:
-			if result.OK {
-				userPresent = 0x01
-			} else {
-				if result.Error != nil {
-					log.Printf("Got pinentry result err: %s", result.Error)
+			select {
+			case result := <-pinResultCh:
+				if result.OK {
+					userPresent = 0x01
+				} else {
+					if result.Error != nil {
+						log.Printf("Got pinentry result err: %s", result.Error)
+					}
+
+					// Got user cancelation, we want to propagate that so the browser gives up.
+					// This isn't normally supported by a key so there's no status code for this.
+					// WrongData seems like the least incorrect status code ¯\_(ツ)_/¯
+					err := token.WriteResponse(parentCtx, evt, nil, statuscode.WrongData)
+					if err != nil {
+						log.Printf("Write WrongData resp err: %s", err)
+					}
+					return
 				}
-
-				// Got user cancelation, we want to propagate that so the browser gives up.
-				// This isn't normally supported by a key so there's no status code for this.
-				// WrongData seems like the least incorrect status code ¯\_(ツ)_/¯
-				err := token.WriteResponse(parentCtx, evt, nil, statuscode.WrongData)
+			case <-childCtx.Done():
+				err := token.WriteResponse(parentCtx, evt, nil, statuscode.ConditionsNotSatisfied)
 				if err != nil {
-					log.Printf("Write WrongData resp err: %s", err)
+					log.Printf("Write swConditionsNotSatisfied resp err: %s", err)
 				}
 				return
 			}
-		case <-childCtx.Done():
-			err := token.WriteResponse(parentCtx, evt, nil, statuscode.ConditionsNotSatisfied)
-			if err != nil {
-				log.Printf("Write swConditionsNotSatisfied resp err: %s", err)
-			}
-			return
 		}
 	}
 
@@ -526,9 +551,15 @@ func (s *server) handleAuthenticate(parentCtx context.Context, token tokenRespon
 }
 
 func (s *server) handleRegister(parentCtx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
+	req := evt.Req
+	if s.skipPresence {
+		log.Printf("WARNING: --insecure-skip-presence: registering without user confirmation")
+		s.registerSite(parentCtx, token, evt)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(parentCtx, 750*time.Millisecond)
 	defer cancel()
-	req := evt.Req
 
 	pinResultCh, err := s.pe.ConfirmPresence("FIDO Confirm Register", req.Register.ChallengeParam, req.Register.ApplicationParam)
 
