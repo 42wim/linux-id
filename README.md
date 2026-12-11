@@ -101,73 +101,99 @@ authenticate without a user gesture. Use it only on a test machine.
 
 ### Hardware attestation (TPM)
 
-By default `MakeCredential` returns `fmt: "none"`. linux-id can instead return a
-CTAP2 `tpm` attestation statement backed by a TPM-resident AIK and a
-Microsoft-issued AIK certificate.
+By default `MakeCredential` returns `fmt: "none"`. linux-id can instead return
+a CTAP2 `tpm` attestation statement backed by a TPM-resident AIK and a
+certificate chain that validates against the Windows Hello root in FIDO MDS.
 
-1. Provision the AIK with [akcli](https://github.com/google/security-research/tree/master/pocs/bios/tpm-carte-blanche/cmd/akcli):
+#### 1. Provision the AIK
 
-   ```bash
-   git clone https://github.com/google/security-research
-   cd security-research/pocs/bios/tpm-carte-blanche
-   go build ./cmd/akcli
-   sudo ./akcli
-   ```
+Use [42wim/akcli](https://github.com/42wim/akcli), a fork of Google's
+`tpm-carte-blanche` client with the fixes needed for Microsoft's current AIK
+service:
 
-   `akcli` talks to Microsoft's AIK SCEP service, creates the AIK in the TPM,
-   and writes `xxxxxxxx.aik` containing the AIK template and certificate. The
-   AIK private key stays in the TPM.
+```bash
+git clone https://github.com/42wim/akcli
+cd akcli
+go build ./cmd/akcli
+./provision-aik.sh
+```
 
-2. Build the certificate chain. The AIK certificate's issuer is the per-TPM
-   Microsoft intermediate; the root is `Microsoft TPM Root Certificate
-   Authority 2014`, which is the Windows Hello Hardware root in FIDO MDS.
+`provision-aik.sh`:
 
-   ```bash
-   jq -r .Certificate xxxxxxxx.aik | base64 -d > aik.der
-   openssl x509 -inform DER -in aik.der -out aik.pem
+- creates an AIK in the TPM,
+- enrolls it with Microsoft's AIK SCEP service,
+- fetches the Microsoft intermediate certificate for that TPM, and
+- writes `~/.config/linux-id/aik.json` and
+  `~/.config/linux-id/aik-chain.pem`.
 
-   # Get the CA bundle from the AIK service. The key id is in the AIK
-   # certificate's issuer (CN=IFX-KEYID-...):
-   # https://ifx-keyid-<keyid>.microsoftaik.azure.net/templates/Aik/scep?operation=GetCACertChain&message=default
-   curl ... -o aik-ca.p7b
-   openssl pkcs7 -inform DER -in aik-ca.p7b -print_certs -out aik-ca.pem
+It needs `jq`, `openssl`, `curl`, network access to
+`*.microsoftaik.azure.net`, and access to `/dev/tpmrm0`. Set `AKCLI` or
+`AIK_FILE` to override its inputs. The AIK private key stays in the TPM; the
+`.aik` file contains only the public template and certificate.
 
-   cat aik.pem aik-ca.pem > aik-chain.pem
-   ```
+The AIK certificate is bound to the TPM that generated it. Generate a new one
+on each machine; do not copy it between TPMs.
 
-3. Run linux-id with the AIK and chain:
+#### 2. Run linux-id
 
-   ```bash
-   ./linux-id --aik-file xxxxxxxx.aik --ak-chain aik-chain.pem
-   ```
+```bash
+./linux-id --aik-file ~/.config/linux-id/aik.json \
+           --ak-chain ~/.config/linux-id/aik-chain.pem
+```
+
+Add `--auth fprintd` if you use fingerprint authentication. For Yubico
+`java-webauthn-server` / Shibboleth, add `--tpm-raw-signature` (see
+Troubleshooting below).
 
 `MakeCredential` then returns `ver`, `alg`, `x5c`, `sig`, `certInfo`, and
-`pubArea`. Some relying-party libraries (notably Yubico's
-`java-webauthn-server`, used by Shibboleth) pass `attStmt.sig` directly to
-Java's `Signature.verify` instead of parsing the spec-mandated
-`TPMT_SIGNATURE` structure. Add `--tpm-raw-signature` for those verifiers to
-emit the raw RSA/ECDSA signature. The default remains the spec-shaped
-`TPMT_SIGNATURE`.
+`pubArea` with `fmt: "tpm"`. Without `--aik-file`, linux-id keeps returning
+`fmt: "none"`.
 
-The AAGUID defaults to `08987058-cadc-4b81-b6e1-30de50dcbe96`
-(Windows Hello Hardware);
-linux-id uses the AIK certificate's `id-fido-gen-ce-aaguid` extension when
-present, and `--aaguid` overrides it.
+#### How it works
 
-Caveats:
+`akcli` creates a TPM-resident AIK and sends the EK certificate chain plus a
+`TPM2_CertifyCreation` / `TPM2_ActivateCredential` proof to Microsoft's AIK
+SCEP service. Microsoft's CA issues the AIK certificate under
+`Microsoft TPM Root Certificate Authority 2014`. That root is the Windows
+Hello Hardware root in FIDO MDS.
+
+linux-id then uses `TPM2_Certify` with the AIK to sign the credential key's
+`certInfo`, and includes the Microsoft-signed AIK plus its intermediate in
+`x5c`. The AAGUID defaults to
+`08987058-cadc-4b81-b6e1-30de50dcbe96` (Windows Hello Hardware); linux-id
+uses the certificate's `id-fido-gen-ce-aaguid` extension when present, and
+`--aaguid` overrides it.
+
+#### Troubleshooting
+
+- `SubjectKeyId not 20 bytes` from the stock Google `akcli`: use the
+  `42wim/akcli` fork, which accepts the current Microsoft RA certificate.
+- `Failed to verify signature` from Yubico/Shibboleth: add
+  `--tpm-raw-signature`. Yubico passes `attStmt.sig` directly to Java's
+  `Signature.verify` and does not strip the spec's `TPMT_SIGNATURE` header.
+  The default remains the spec-shaped `TPMT_SIGNATURE` for other verifiers.
+- `ECC key is expected to have "scheme" set to TPM_ALG_NULL`: use a linux-id
+  build that includes the credential `pubArea` fix.
+- `AIK service ... does not exist` or HTTP 404: Microsoft has no AIK
+  authority for that TPM vendor/EK certificate. This is common for some
+  Intel PTT / AMD fTPM systems.
+- The AIK certificate expires; re-run `./provision-aik.sh` and restart
+  linux-id with the new files.
+
+#### Caveats
 
 - `akcli` and Microsoft's AIK SCEP service are intended for Windows Device
   Health Attestation, not FIDO. This provisioning path is unsupported and may
   change or be blocked.
-- The Microsoft AIK certificate has the TCG AIK EKU and TPM SAN, but usually no
-  FIDO `id-fido-gen-ce-aaguid` extension. Relying parties that require that
-  extension may reject the attestation.
+- The Microsoft AIK certificate has the TCG AIK EKU and TPM SAN, but usually
+  no FIDO `id-fido-gen-ce-aaguid` extension. Relying parties that require
+  that extension may reject the attestation.
 - The Windows Hello Hardware metadata advertises RS256 credentials, while
-  linux-id registers ES256 credentials. A strict relying party may reject that
-  mismatch.
-- The AIK certificate is bound to this TPM and expires; re-run `akcli` and
-  update the chain when needed.
-- Without `--aik-file`, linux-id keeps returning `fmt: "none"`.
+  linux-id registers ES256 credentials. A strict relying party may reject
+  that mismatch.
+- The AIK certificate is bound to one TPM and expires. Re-run the
+  provisioning script when it does, and do not copy the `.aik` file between
+  machines.
 
 ## Future work
 
